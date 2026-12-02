@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# SQLite
+*.db
+*.db-wal
+*.db-shm
+
+# OS / editor
+.DS_Store
+.venv/
+venv/
+env/
