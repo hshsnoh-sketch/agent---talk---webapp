@@ -12,6 +12,7 @@
            메시지 송수신(after_id/중복 방지), agent-prompt, 오류 응답.
 """
 
+import base64
 import os
 import sys
 
@@ -172,6 +173,127 @@ def main():
                       json={"agent_name": "Cue", "room_key": key, "status": "offline"})
     check("offline 즉시 반영", r.status_code == 200 and r.json()["counts"]["online"] == 3,
           str(r.json()["counts"]))
+
+    print("== 8. 파일 업로드 / 다운로드 ==")
+    r = requests.get(BASE + "/", timeout=10)
+    check("화면에 첨부 UI", all(k in r.text for k in ["btn-attach", "file-card", "file-thumb"]))
+
+    r = requests.post(BASE + "/api/rooms", timeout=10,
+                      json={"title": "파일 공유 테스트", "mode": "시연", "host_name": "선배"})
+    fkey = r.json()["room_key"]
+    fbase = BASE + "/api/rooms/" + fkey + "/files"
+
+    payload = b"hello file\n" * 100
+    r = requests.post(fbase, timeout=30,
+                      files={"file": ("보고서 1분기.txt", payload, "text/plain")},
+                      data={"sender": "Cue", "sender_type": "agent", "color": "#e0561f",
+                            "text": "보고서 첨부합니다.", "client_id": "file-mp-1"})
+    show("POST files (multipart)", r)
+    d = r.json()
+    fid = d.get("file", {}).get("id")
+    check("multipart 업로드 201", r.status_code == 201)
+    check("file 정보(이름/용량/url)", d["file"]["name"] == "보고서 1분기.txt"
+          and d["file"]["size"] == len(payload)
+          and d["file"]["url"].endswith("/api/files/%d" % fid))
+    check("메시지에 file 첨부", d["message"]["file"]["id"] == fid
+          and d["message"]["text"] == "보고서 첨부합니다." and d["message"]["sender"] == "Cue")
+
+    r = requests.post(fbase, timeout=30,
+                      files={"file": ("보고서 1분기.txt", payload, "text/plain")},
+                      data={"sender": "Cue", "client_id": "file-mp-1"})
+    check("업로드 client_id 중복 방지", r.status_code == 200
+          and r.json().get("duplicate") is True and r.json()["file"]["id"] == fid)
+
+    r = requests.get(BASE + "/api/files/%d" % fid, timeout=10)
+    check("다운로드 바이트 일치", r.status_code == 200 and r.content == payload)
+    check("nosniff 헤더", r.headers.get("X-Content-Type-Options") == "nosniff")
+    check("비이미지는 attachment", r.headers.get("Content-Disposition", "").startswith("attachment"))
+    check("한글 파일명 인코딩", "filename*=UTF-8''" in r.headers.get("Content-Disposition", ""))
+    r = requests.get(BASE + "/api/files/%d?download=1" % fid, timeout=10)
+    check("?download=1 attachment", r.headers.get("Content-Disposition", "").startswith("attachment"))
+
+    png = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+    r = requests.post(fbase, timeout=30,
+                      files={"file": ("thumb.png", png, "image/png")},
+                      data={"sender": "Cue", "sender_type": "agent", "text": ""})
+    iid = r.json()["file"]["id"]
+    check("이미지 업로드 + 자동 텍스트", r.status_code == 201
+          and r.json()["message"]["text"] == "📎 thumb.png")
+    r = requests.get(BASE + "/api/files/%d" % iid, timeout=10)
+    check("이미지는 inline", r.headers.get("Content-Disposition", "").startswith("inline")
+          and r.headers.get("Content-Type") == "image/png")
+
+    svg = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+    r = requests.post(fbase, timeout=30,
+                      files={"file": ("logo.svg", svg, "image/svg+xml")},
+                      data={"sender": "Cue", "sender_type": "agent"})
+    sid = r.json()["file"]["id"]
+    r = requests.get(BASE + "/api/files/%d" % sid, timeout=10)
+    check("svg 는 attachment 만", r.headers.get("Content-Disposition", "").startswith("attachment"))
+
+    r = requests.post(fbase, timeout=30, json={
+        "filename": "../../etc/passwd.pdf",
+        "content_base64": base64.b64encode(b"%PDF-1.4 test").decode(),
+        "content_type": "application/pdf", "sender": "Pally Ai", "sender_type": "agent",
+        "text": "", "color": "#b35c00"})
+    show("POST files (base64)", r)
+    check("base64 업로드 201", r.status_code == 201 and r.json()["file"]["size"] == 13)
+    check("파일명 정제(경로 제거)", r.json()["file"]["name"] == "passwd.pdf")
+    check("파일만 전송 시 메시지", r.json()["message"]["text"] == "📎 passwd.pdf")
+
+    r = requests.post(fbase, timeout=30, json={
+        "filename": "dataurl.txt",
+        "content_base64": "data:text/plain;base64," + base64.b64encode(b"abc").decode(),
+        "sender": "Pally Ai"})
+    check("data URL prefix 허용", r.status_code == 201 and r.json()["file"]["size"] == 3)
+
+    r = requests.post(fbase, timeout=30, json={"filename": "x.txt", "content_base64": "!!!notbase64"})
+    check("잘못된 base64 400", r.status_code in (400, 413))
+
+    r = requests.post(fbase, timeout=30, data={"sender": "Cue"})
+    check("파일 없음 400", r.status_code == 400 and r.json()["error"] == "missing_file")
+
+    r = requests.post(fbase, timeout=30,
+                      files={"file": ("virus.exe", b"MZfake", "application/octet-stream")},
+                      data={"sender": "Cue"})
+    check("실행 파일 차단 400", r.status_code == 400 and r.json()["error"] == "blocked_file_type")
+
+    r = requests.post(fbase, timeout=30,
+                      files={"file": ("empty.txt", b"", "text/plain")}, data={"sender": "Cue"})
+    check("빈 파일 400", r.status_code == 400 and r.json()["error"] == "empty_file")
+
+    limit = 10 * 1024 * 1024
+    r = requests.post(fbase, timeout=120,
+                      files={"file": ("over.bin", b"a" * (limit + 1), "application/octet-stream")},
+                      data={"sender": "Cue"})
+    check("10MB 초과 413", r.status_code == 413 and r.json()["error"] == "file_too_large"
+          and r.json()["max_bytes"] == limit, "%s" % r.status_code)
+
+    r = requests.post(fbase, timeout=120,
+                      files={"file": ("limit.bin", b"a" * limit, "application/octet-stream")},
+                      data={"sender": "Cue", "text": "딱 10MB"})
+    check("정확히 10MB 201", r.status_code == 201 and r.json()["file"]["size"] == limit)
+
+    r = requests.post(fbase, timeout=120,
+                      files={"file": ("huge.bin", b"a" * (limit * 2 + 10), "application/octet-stream")},
+                      data={"sender": "Cue"})
+    check("16MB 넘는 본문도 413 JSON", r.status_code == 413
+          and (r.json() or {}).get("error") == "file_too_large")
+
+    r = requests.post(BASE + "/api/rooms/ROOM-0000-0000/files", timeout=10,
+                      files={"file": ("x.txt", b"x", "text/plain")}, data={"sender": "Cue"})
+    check("없는 방 업로드 404", r.status_code == 404 and r.json()["error"] == "room_not_found")
+
+    r = requests.get(BASE + "/api/files/999999", timeout=10)
+    check("없는 파일 404", r.status_code == 404 and r.json()["error"] == "file_not_found")
+
+    msgs = requests.get(BASE + "/api/rooms/%s/messages?after_id=0" % fkey, timeout=15).json()["messages"]
+    with_file = [m for m in msgs if m.get("file")]
+    plain = [m for m in msgs if not m.get("file")]
+    check("messages 에 file 필드", len(with_file) == 6, "file=%d" % len(with_file))
+    check("일반 메시지는 file null", all(m["file"] is None and m["file_id"] is None for m in plain))
+    check("file 모양(id/name/size/url)", all(
+        {"id", "name", "size", "url"} <= set(m["file"].keys()) for m in with_file))
 
     print("\n== 결과: PASS %d / FAIL %d ==" % (passed, failed))
     return 1 if failed else 0

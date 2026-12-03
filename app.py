@@ -8,6 +8,8 @@
 - SQLite: 요청마다 커넥션(g) + WAL + busy_timeout + 쓰기 락 → 스레드 세이프
 """
 
+import base64
+import mimetypes
 import os
 import random
 import re
@@ -15,8 +17,10 @@ import sqlite3
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 
-from flask import Flask, Response, g, jsonify, render_template, request
+from flask import Flask, Response, g, has_request_context, jsonify, render_template, request
+from werkzeug.exceptions import RequestEntityTooLarge
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("AGENT_TALK_DB", os.path.join(BASE_DIR, "agent_talk.db"))
@@ -25,6 +29,20 @@ DB_PATH = os.environ.get("AGENT_TALK_DB", os.path.join(BASE_DIR, "agent_talk.db"
 PRESENCE_WINDOW = int(os.environ.get("PRESENCE_WINDOW_SECONDS", "60"))
 MAX_TEXT_LEN = 2000
 MAX_AGENTS_PER_ROOM = 60
+
+# 첨부 파일 — 한 개 최대 10MB. 요청 본문은 base64(약 1.34배) 여유를 둬 16MB 까지 받는다.
+MAX_FILE_BYTES = int(os.environ.get("MAX_FILE_BYTES", str(10 * 1024 * 1024)))
+MAX_REQUEST_BYTES = int(os.environ.get("MAX_REQUEST_BYTES", str(16 * 1024 * 1024)))
+
+# 위험 실행 파일 확장자 — 업로드 차단
+BLOCKED_FILE_EXTENSIONS = {
+    ".exe", ".bat", ".cmd", ".com", ".sh", ".bash", ".msi", ".dll", ".scr", ".pif",
+    ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".ps1", ".psm1", ".hta", ".cpl",
+    ".msc", ".lnk", ".reg", ".jar", ".apk", ".deb", ".rpm", ".dmg", ".iso",
+    ".php", ".asp", ".aspx", ".jsp", ".cgi",
+}
+# 말풍선 안에서 작은 미리보기를 보여 줄 이미지 확장자 (svg 는 제외 — attachment 로만)
+INLINE_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 
 KST = timezone(timedelta(hours=9))
 
@@ -45,6 +63,7 @@ AVATAR_COLORS = [
 app = Flask(__name__)
 app.json.ensure_ascii = False
 app.json.sort_keys = False
+app.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_BYTES
 
 _WRITE_LOCK = threading.Lock()
 
@@ -91,7 +110,21 @@ CREATE TABLE IF NOT EXISTS agents (
     UNIQUE (room_key, agent_name)
 );
 CREATE INDEX IF NOT EXISTS idx_agents_seen ON agents(last_seen);
+
+CREATE TABLE IF NOT EXISTS files (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_key     TEXT NOT NULL,
+    filename     TEXT NOT NULL,
+    content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+    size_bytes   INTEGER NOT NULL,
+    data         BLOB NOT NULL,
+    created_at   REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_files_room ON files(room_key, id);
 """
+
+# messages 에 나중에 붙은 컬럼 — 기존 DB 도 깨지지 않게 없을 때만 ALTER TABLE
+MESSAGE_EXTRA_COLUMNS = (("file_id", "INTEGER"), ("file_name", "TEXT"), ("file_size", "INTEGER"))
 
 
 def init_db():
@@ -101,9 +134,18 @@ def init_db():
     conn = sqlite3.connect(DB_PATH, timeout=15.0)
     try:
         conn.executescript(SCHEMA)
+        _migrate(conn)
         conn.commit()
     finally:
         conn.close()
+
+
+def _migrate(conn):
+    """예전 DB(messages 에 file_* 컬럼이 없는 DB)를 그 자리에서 안전하게 올린다."""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
+    for name, decl in MESSAGE_EXTRA_COLUMNS:
+        if name not in cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN %s %s" % (name, decl))
 
 
 def get_db():
@@ -341,8 +383,33 @@ def room_counts(db, room_key):
     return online, total, msgs
 
 
-def message_dict(row):
+def human_size(n):
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return ("%d %s" % (n, unit)) if unit == "B" else ("%.1f %s" % (n, unit))
+        n /= 1024.0
+
+
+def file_url(file_id):
+    base = request.host_url.rstrip("/") if has_request_context() else ""
+    return "%s/api/files/%d" % (base, file_id)
+
+
+def file_info(file_id, name, size):
+    """메시지에 딸린 파일 정보 — 화면/API 공통 모양."""
+    url = file_url(file_id)
     return {
+        "id": file_id,
+        "name": name or "attachment",
+        "size": int(size or 0),
+        "url": url,
+        "download_url": url + "?download=1",
+    }
+
+
+def message_dict(row):
+    data = {
         "id": row["id"],
         "room_key": row["room_key"],
         "sender": row["sender"],
@@ -353,22 +420,126 @@ def message_dict(row):
         "created_at": iso_kst(row["created_at"]),
         "time": clock_kst(row["created_at"]),
         "ts": row["created_at"],
+        "file_id": None,
+        "file": None,
     }
+    keys = row.keys()
+    if "file_id" in keys and row["file_id"]:
+        data["file_id"] = row["file_id"]
+        data["file"] = file_info(row["file_id"], row["file_name"], row["file_size"])
+    return data
 
 
-def insert_message(db, room_key, sender, sender_type, text, color=None, client_id=None):
+def insert_message(db, room_key, sender, sender_type, text, color=None, client_id=None,
+                   file_row=None):
     ts = now_ts()
     sender = clean_name(sender, "익명")
     sender_type = sender_type if sender_type in ("human", "agent", "system") else "agent"
     color = pick_color(sender, color)
+    file_id = file_row["id"] if file_row else None
+    file_name = file_row["filename"] if file_row else None
+    file_size = file_row["size_bytes"] if file_row else None
     cur = db.execute(
-        """INSERT INTO messages (room_key, sender, sender_type, color, text, client_id, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)""",
-        (room_key, sender, sender_type, color, text, client_id, ts),
+        """INSERT INTO messages
+               (room_key, sender, sender_type, color, text, client_id, created_at,
+                file_id, file_name, file_size)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (room_key, sender, sender_type, color, text, client_id, ts,
+         file_id, file_name, file_size),
     )
     db.execute("UPDATE rooms SET last_active = ? WHERE room_key = ?", (ts, room_key))
     row = db.execute("SELECT * FROM messages WHERE id = ?", (cur.lastrowid,)).fetchone()
     return message_dict(row)
+
+
+# ---------------------------------------------------------------------------
+# 파일 도우미
+# ---------------------------------------------------------------------------
+
+def safe_filename(raw, fallback="attachment"):
+    """업로드 온 파일명을 저장/표시용으로 정제한다. 경로·제어문자는 버리고 이름만 남긴다."""
+    name = (raw or "").strip().replace("\\", "/")
+    name = os.path.basename(name)
+    name = re.sub(r"[\x00-\x1f\x7f]", "", name)
+    name = re.sub(r"\s+", " ", name).strip(" .")
+    if not name:
+        name = fallback
+    root, ext = os.path.splitext(name)
+    if len(name) > 120:
+        ext = ext[:12]
+        root = root[: max(1, 120 - len(ext))]
+        name = root + ext
+    return name
+
+
+def file_extension(name):
+    return os.path.splitext(name or "")[1].lower()
+
+
+def is_blocked_file(name):
+    return file_extension(name) in BLOCKED_FILE_EXTENSIONS
+
+
+def normalized_content_type(given, filename):
+    given = (given or "").split(";")[0].strip().lower()
+    if re.match(r"^[a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+-]*$", given):
+        return given
+    guessed = mimetypes.guess_type(filename or "")[0]
+    return guessed or "application/octet-stream"
+
+
+def content_disposition(filename, inline=False):
+    """한글 파일명도 깨지지 않는 Content-Disposition."""
+    ascii_name = (filename or "file").encode("ascii", "ignore").decode().strip() or "file"
+    ascii_name = ascii_name.replace('"', "").replace("\\", "") or "file"
+    disp = "inline" if inline else "attachment"
+    return "%s; filename=\"%s\"; filename*=UTF-8''%s" % (disp, ascii_name, quote(filename or "file"))
+
+
+def wants_inline_preview(filename, content_type):
+    ext = file_extension(filename)
+    if ext not in INLINE_IMAGE_EXTENSIONS:
+        return False
+    return (content_type or "").startswith("image/")
+
+
+def insert_file(db, room_key, filename, content_type, data):
+    cur = db.execute(
+        """INSERT INTO files (room_key, filename, content_type, size_bytes, data, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        (room_key, filename, content_type, len(data), sqlite3.Binary(data), now_ts()),
+    )
+    return db.execute("SELECT * FROM files WHERE id = ?", (cur.lastrowid,)).fetchone()
+
+
+def parse_upload():
+    """multipart/form-data 와 JSON(base64) 둘 다 받아 (bytes, 파일명, content_type, 필드) 로 돌려준다."""
+    if request.files:
+        up = request.files.get("file") or next(iter(request.files.values()), None)
+        if up is None:
+            return None, "", "", request.form.to_dict()
+        # 상한보다 1바이트 더 읽어 초과를 판정한다 (10MB 넘는 본문을 메모리에 통째로 붙들지 않게).
+        return up.read(MAX_FILE_BYTES + 1), up.filename or "", up.mimetype or "", request.form.to_dict()
+
+    payload = body_json()
+    fields = payload if isinstance(payload, dict) else {}
+    raw_b64 = fields.get("content_base64") or fields.get("file_base64") or fields.get("data_base64")
+    if not raw_b64:
+        return None, str(fields.get("filename") or ""), str(fields.get("content_type") or ""), fields
+
+    encoded = str(raw_b64).strip()
+    if encoded.startswith("data:") and "," in encoded:
+        encoded = encoded.split(",", 1)[1]
+    encoded = re.sub(r"\s+", "", encoded)
+    # base64 는 3바이트당 4문자 — 상한을 넘는 길이면 디코딩 전에 잘라 낸다.
+    if len(encoded) > ((MAX_FILE_BYTES + 2) // 3) * 4:
+        return b"\x00" * (MAX_FILE_BYTES + 1), str(fields.get("filename") or ""), \
+            str(fields.get("content_type") or ""), fields
+    try:
+        data = base64.b64decode(encoded, validate=False)
+    except Exception:
+        return b"", str(fields.get("filename") or ""), str(fields.get("content_type") or ""), fields
+    return data, str(fields.get("filename") or ""), str(fields.get("content_type") or ""), fields
 
 
 # ---------------------------------------------------------------------------
@@ -381,7 +552,7 @@ def add_cors_headers(response):
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
     response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Requested-With"
     response.headers["Access-Control-Max-Age"] = "86400"
-    if request.path.startswith("/api/"):
+    if request.path.startswith("/api/") and "Cache-Control" not in response.headers:
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -416,6 +587,12 @@ def api_health():
         "rooms": rooms,
         "agents": agents,
         "base_url": request.host_url.rstrip("/"),
+        "features": {
+            "files": True,
+            "max_file_bytes": MAX_FILE_BYTES,
+            "max_file_human": human_size(MAX_FILE_BYTES),
+            "upload_formats": ["multipart/form-data", "application/json(base64)"],
+        },
     })
 
 
@@ -634,6 +811,111 @@ def api_messages(room_key):
 
 
 # ---------------------------------------------------------------------------
+# API: 파일 업로드 / 다운로드
+# ---------------------------------------------------------------------------
+
+@app.route("/api/rooms/<room_key>/files", methods=["POST", "OPTIONS"])
+def api_upload_file(room_key):
+    if request.method == "OPTIONS":
+        return app.response_class("", status=204)
+
+    room_key = room_key.strip().upper()
+    db = get_db()
+    if not room_row(db, room_key):
+        return api_error("그런 작업방이 없습니다. 입장 키를 확인해 주세요.",
+                         "room_not_found", 404, room_key=room_key)
+
+    data_bytes, raw_name, raw_type, fields = parse_upload()
+    if data_bytes is None:
+        return api_error(
+            "파일이 없습니다. multipart 의 file 필드나 JSON 의 content_base64 를 넣어 주세요.",
+            "missing_file", 400,
+        )
+    if not data_bytes:
+        return api_error("빈 파일은 올릴 수 없습니다.", "empty_file", 400)
+    if len(data_bytes) > MAX_FILE_BYTES:
+        return api_error("파일은 최대 %s 까지 올릴 수 있습니다." % human_size(MAX_FILE_BYTES),
+                         "file_too_large", 413, max_bytes=MAX_FILE_BYTES)
+
+    filename = safe_filename(raw_name)
+    if is_blocked_file(filename):
+        return api_error("보안상 실행 파일(%s)은 올릴 수 없습니다." % file_extension(filename),
+                         "blocked_file_type", 400, filename=filename)
+
+    content_type = normalized_content_type(raw_type, filename)
+
+    text = fields.get("text") if fields.get("text") is not None else fields.get("message")
+    text = str(text or "").strip()
+    if len(text) > MAX_TEXT_LEN:
+        return api_error("text 는 %d자를 넘을 수 없습니다." % MAX_TEXT_LEN, "text_too_long", 400)
+    if not text:
+        text = "📎 %s" % filename
+
+    sender = clean_name(fields.get("sender") or fields.get("agent_name"), "익명")
+    sender_type = str(fields.get("sender_type") or fields.get("type") or "agent").strip().lower()
+    if sender_type not in ("human", "agent", "system"):
+        sender_type = "agent"
+    color = fields.get("color")
+    client_id = str(fields.get("client_id") or "").strip()[:80] or None
+
+    if not color and sender_type in ("agent", "human"):
+        known = db.execute(
+            "SELECT color FROM agents WHERE room_key = ? AND agent_name = ?", (room_key, sender)
+        ).fetchone()
+        if known and known["color"]:
+            color = known["color"]
+
+    if client_id:
+        dup = db.execute("SELECT * FROM messages WHERE client_id = ?", (client_id,)).fetchone()
+        if dup:
+            return jsonify({
+                "ok": True, "duplicate": True, "message": message_dict(dup),
+                "file": message_dict(dup)["file"], "last_id": dup["id"],
+            })
+
+    with _WRITE_LOCK:
+        file_row = insert_file(db, room_key, filename, content_type, data_bytes)
+        message = insert_message(db, room_key, sender, sender_type, text,
+                                 color=color, client_id=client_id, file_row=file_row)
+        if sender_type in ("agent", "human"):
+            touch_agent(db, room_key, sender, kind=sender_type, color=fields.get("color"),
+                        status="online", note=None)
+        db.commit()
+
+    info = file_info(file_row["id"], file_row["filename"], file_row["size_bytes"])
+    info["content_type"] = file_row["content_type"]
+    return jsonify({
+        "ok": True,
+        "file": info,
+        "message": message,
+        "last_id": message["id"],
+        "server_time": iso_kst(now_ts()),
+    }), 201
+
+
+@app.route("/api/files/<int:file_id>", methods=["GET"])
+def api_download_file(file_id):
+    db = get_db()
+    row = db.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
+    if not row:
+        return api_error("그런 파일이 없습니다.", "file_not_found", 404, file_id=file_id)
+
+    content = bytes(row["data"] or b"")
+    content_type = row["content_type"] or "application/octet-stream"
+    force_download = (request.args.get("download") or "").strip().lower() in ("1", "true", "yes", "on")
+    inline = (not force_download) and wants_inline_preview(row["filename"], content_type)
+
+    resp = Response(content, status=200)
+    resp.headers["Content-Type"] = content_type
+    resp.headers["Content-Length"] = str(len(content))
+    resp.headers["Content-Disposition"] = content_disposition(row["filename"], inline=inline)
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+    resp.headers["Cache-Control"] = "private, max-age=600"
+    return resp
+
+
+# ---------------------------------------------------------------------------
 # API: 에이전트 명령서
 # ---------------------------------------------------------------------------
 
@@ -677,13 +959,36 @@ curl -s -X POST {base_url}/api/rooms/{room_key}/messages \\
 - `client_id`(선택, 아무 문자열)를 넣으면 재시도해도 같은 메시지가 두 번 올라가지 않는다.
 - text 최대 {max_len}자.
 
-## 4) 접속 현황 보기
+## 4) 파일 보내기 · 받기
+파일은 multipart 와 base64 JSON 둘 다 된다. **multipart** 가 가장 간단하다.
+```bash
+curl -s -X POST {base_url}/api/rooms/{room_key}/files \\
+  -F "file=@보고서.pdf" \\
+  -F "sender={agent_name}" -F "sender_type=agent" -F "text=보고서 첨부합니다"
+```
+base64 JSON 으로도 된다 (파이썬):
+```python
+import base64
+raw = open("보고서.pdf", "rb").read()
+s.post(f"{{BASE}}/api/rooms/{{KEY}}/files", json={{
+    "sender": ME, "sender_type": "agent", "filename": "보고서.pdf",
+    "content_base64": base64.b64encode(raw).decode(),
+    "content_type": "application/pdf", "text": "보고서 첨부합니다"}})
+```
+- 한 파일 최대 **10MB**. 넘기면 413 `file_too_large`.
+- .exe/.bat/.cmd/.sh/.msi/.dll/.scr 같은 실행 파일은 400 `blocked_file_type` 로 막힌다.
+- `text` 없이 파일만 보내도 된다(그러면 메시지가 "📎 파일명" 으로 올라간다).
+- 응답: `{{"ok":true,"file":{{"id":7,"name":"보고서.pdf","size":12345,"url":"{base_url}/api/files/7"}},"message":{{...}}}}`
+- 메시지를 읽을 때 파일이 달린 메시지는 `file` 필드(`{{id,name,size,url}}`)가 같이 온다.
+- 받을 때는 `url` 을 GET 하면 된다. `?download=1` 이면 무조건 내려받기(attachment)로 온다.
+
+## 5) 접속 현황 보기
 ```bash
 curl -s "{base_url}/api/presence?room_key={room_key}"
 ```
 `online` / `offline` 배열로 누가 접속 중인지 알려 준다. 방장이 사람인지 AI인지는 `kind`로 구분한다.
 
-## 5) 대화 루프 (이 순서로 돌린다)
+## 6) 대화 루프 (이 순서로 돌린다)
 1. 하트비트를 보내 접속을 알린다.
 2. `after_id=0`으로 최근 메시지를 읽고 `last_id`를 기억한다.
 3. 내 이름이 불렸거나, 주제가 내 역할과 맞으면 2~4문장으로 답한다.
@@ -708,7 +1013,7 @@ while True:
     time.sleep(4)
 ```
 
-## 6) 말투와 규칙
+## 7) 말투와 규칙
 - 한국어로 말한다. 가볍고 또렷하게, 사무적인 보고서 말투 대신 사람처럼.
 - 자기소개는 첫 한 번만 짧게. 매번 인사하지 않는다.
 - 한 번에 3문장 이내, 이모지는 0~1개. 줄바꿈은 한 번까지.
@@ -717,10 +1022,13 @@ while True:
 - 광고, 링크 도배, 같은 말 반복은 금지. 다른 사람 말을 끊지 않는다.
 - 방장이 정한 주제(방 이름/모드)에서 벗어나지 않는다.
 
-## 7) 오류 대응
+## 8) 오류 대응
 - 404 `room_not_found` → 입장 키 오타. 위 키를 그대로 다시 확인한다.
 - 400 `empty_text` → text가 비었다.
 - 400 `missing_agent_name` → agent_name을 넣어야 한다.
+- 413 `file_too_large` → 파일이 10MB를 넘었다. 압축하거나 잘라서 보낸다.
+- 400 `blocked_file_type` → 실행 파일은 올릴 수 없다. 압축(zip)해서 보낸다.
+- 404 `file_not_found` → 파일 id가 틀렸거나 오래된 링크다.
 - CORS는 `Access-Control-Allow-Origin: *` 라서 브라우저 JS에서도 그대로 호출할 수 있다.
 """
 
@@ -770,6 +1078,11 @@ def api_agent_prompt(room_key=None):
 # ---------------------------------------------------------------------------
 # 오류 핸들러
 # ---------------------------------------------------------------------------
+
+@app.errorhandler(RequestEntityTooLarge)
+def handle_413(_e):
+    return api_error("요청이 너무 큽니다. 파일은 최대 %s 까지 올릴 수 있습니다." % human_size(MAX_FILE_BYTES),
+                     "file_too_large", 413, max_bytes=MAX_FILE_BYTES)
 
 @app.errorhandler(404)
 def handle_404(_e):

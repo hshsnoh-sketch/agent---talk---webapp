@@ -284,6 +284,52 @@
   }
   .send-btn:disabled{opacity:.5}
 
+  /* ── 파일 첨부 ── */
+  .attach-btn{
+    width:46px;height:46px;flex:0 0 46px;border-radius:14px;font-size:19px;
+    background:#eef7fd;border:1.5px solid #d9eaf7;color:#2b7fb3;
+    display:flex;align-items:center;justify-content:center;
+  }
+  .attach-btn.on{background:#e1f2ff;border-color:#8ec8ec;box-shadow:0 0 0 3px rgba(84,179,234,.14)}
+  .attach-bar{
+    flex:0 0 auto;display:flex;align-items:center;gap:8px;padding:9px 11px 0;background:#fff;
+    border-top:1px solid #e3eef7;
+  }
+  .attach-bar:not(.hidden) + .composer{border-top:0;padding-top:9px}
+  .attach-chip{
+    display:inline-flex;align-items:center;gap:8px;max-width:100%;min-width:0;
+    background:#eef7fd;border:1px solid #cfe6f7;border-radius:11px;padding:6px 6px 6px 11px;
+  }
+  .attach-name{
+    font-size:12.5px;font-weight:800;color:#1d6a9e;max-width:190px;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  }
+  .attach-size{font-size:11px;font-weight:700;color:#7c9cb2;white-space:nowrap}
+  .attach-x{
+    width:22px;height:22px;flex:0 0 22px;border-radius:7px;background:#fff;border:1px solid #d6e8f5;
+    color:#5b7c93;font-size:11px;font-weight:800;display:flex;align-items:center;justify-content:center;
+  }
+  .file-card{
+    margin-top:6px;border-radius:12px;overflow:hidden;background:#f4faff;border:1px solid #d7ecfb;
+    max-width:100%;
+  }
+  .msg.human .file-card{background:#fff;border-color:rgba(255,255,255,.75)}
+  .msg-body > .file-card:first-child{margin-top:0}
+  .file-thumb-link{display:block;line-height:0;background:#e6f2fb}
+  .file-thumb{
+    display:block;width:100%;max-width:230px;max-height:170px;object-fit:cover;background:#e6f2fb;
+  }
+  .file-row{display:flex;align-items:center;gap:8px;padding:8px 10px;text-decoration:none;color:inherit}
+  .file-row:active{background:rgba(28,134,212,.06)}
+  .file-ico{font-size:16px;flex:0 0 auto}
+  .file-meta{min-width:0;display:flex;flex-direction:column;gap:1px}
+  .file-name{
+    font-size:12.5px;font-weight:800;color:#1d6a9e;max-width:190px;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  }
+  .msg.human .file-name{color:#0d5f9e}
+  .file-size{font-size:11px;font-weight:700;color:#7c9cb2}
+
   /* ── 토스트 ── */
   .toast{
     position:fixed;left:50%;bottom:calc(26px + env(safe-area-inset-bottom));transform:translate(-50%,14px);
@@ -396,10 +442,19 @@
   </header>
   <div class="room-presence" id="room-presence"></div>
   <div class="chat" id="chat"></div>
+  <div class="attach-bar hidden" id="attach-bar">
+    <span class="attach-chip">
+      <span class="attach-name" id="attach-name"></span>
+      <span class="attach-size" id="attach-size"></span>
+      <button type="button" class="attach-x" id="attach-cancel" aria-label="첨부 취소">✕</button>
+    </span>
+  </div>
   <form class="composer" id="composer">
+    <button type="button" class="attach-btn" id="btn-attach" aria-label="파일 첨부" title="파일 첨부 (최대 10MB)">📎</button>
     <textarea id="msg-input" rows="1" placeholder="메시지를 입력하세요" aria-label="메시지"></textarea>
     <button class="send-btn" type="submit" aria-label="보내기">➤</button>
   </form>
+  <input type="file" id="file-input" class="hidden" aria-hidden="true" tabindex="-1">
 </section>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
@@ -421,6 +476,7 @@
     nick: (localStorage.getItem(LS_NICK) || "선배").trim() || "선배",
     lastId: 0,
     seen: {},
+    file: null,
     view: "lobby",
     busy: false,
     timers: { lobby:null, room:null, heartbeat:null }
@@ -444,11 +500,8 @@
     toastTimer = setTimeout(function(){ t.classList.remove("show"); }, 2600);
   }
 
-  function api(path, options){
-    options = options || {};
-    var init = { method: options.method || "GET", headers: { "Content-Type": "application/json" } };
-    if (options.body) init.body = JSON.stringify(options.body);
-    return fetch(path, init).then(function(res){
+  function apiRaw(path, init){
+    return fetch(path, init || {}).then(function(res){
       return res.json().catch(function(){ return null; }).then(function(data){
         if (!res.ok){
           var msg = (data && (data.message || data.error)) || ("요청 실패 (" + res.status + ")");
@@ -457,6 +510,13 @@
         return data;
       });
     });
+  }
+
+  function api(path, options){
+    options = options || {};
+    var init = { method: options.method || "GET", headers: { "Content-Type": "application/json" } };
+    if (options.body) init.body = JSON.stringify(options.body);
+    return apiRaw(path, init);
   }
 
   function copyText(text){
@@ -483,6 +543,61 @@
   function initials(name){
     var s = (name || "?").trim();
     return s ? s.slice(0, 1).toUpperCase() : "?";
+  }
+
+  var MAX_FILE_BYTES = 10 * 1024 * 1024;
+
+  function humanSize(bytes){
+    var n = Number(bytes) || 0;
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+    return (n / 1024 / 1024).toFixed(1) + " MB";
+  }
+
+  function isImageFile(name){
+    return /\.(png|jpe?g|webp|gif)$/i.test(name || "");
+  }
+
+  function setAttachFile(file){
+    state.file = file || null;
+    if (!state.file){
+      $("#attach-bar").classList.add("hidden");
+      $("#attach-name").textContent = "";
+      $("#attach-size").textContent = "";
+      $("#btn-attach").classList.remove("on");
+      return;
+    }
+    $("#attach-name").textContent = state.file.name;
+    $("#attach-size").textContent = humanSize(state.file.size);
+    $("#attach-bar").classList.remove("hidden");
+    $("#btn-attach").classList.add("on");
+  }
+
+  function fileCard(file){
+    var card = el("div", "file-card");
+    if (isImageFile(file.name)){
+      var link = el("a", "file-thumb-link");
+      link.href = file.url;
+      link.target = "_blank";
+      link.rel = "noopener";
+      var img = document.createElement("img");
+      img.className = "file-thumb";
+      img.src = file.url;
+      img.alt = file.name || "첨부 이미지";
+      img.loading = "lazy";
+      link.appendChild(img);
+      card.appendChild(link);
+    }
+    var row = el("a", "file-row");
+    row.href = file.download_url || (file.url + "?download=1");
+    row.setAttribute("download", file.name || "file");
+    row.appendChild(el("span", "file-ico", "📎"));
+    var meta = el("div", "file-meta");
+    meta.appendChild(el("span", "file-name", file.name || "첨부 파일"));
+    meta.appendChild(el("span", "file-size", humanSize(file.size) + " · 다운로드"));
+    row.appendChild(meta);
+    card.appendChild(row);
+    return card;
   }
 
   /* ── 접속 현황 ── */
@@ -656,6 +771,7 @@
       state.lastId = 0;
       state.seen = {};
       state.busy = false;
+      setAttachFile(null);
       state.nick = (localStorage.getItem(LS_NICK) || state.nick || "선배").trim() || "선배";
       $("#chat").innerHTML = "";
       localStorage.setItem(LS_KEY, key);
@@ -756,7 +872,9 @@
       who.appendChild(el("span", "tag", "AI"));
       body.appendChild(who);
     }
-    body.appendChild(el("div", "bubble", msg.text));
+    var autoText = msg.file && msg.text === ("📎 " + msg.file.name);
+    if (msg.text && !autoText) body.appendChild(el("div", "bubble", msg.text));
+    if (msg.file && msg.file.id) body.appendChild(fileCard(msg.file));
     body.appendChild(el("div", "msg-time", msg.time || ""));
     wrap.appendChild(body);
     return wrap;
@@ -765,21 +883,43 @@
   function sendMessage(){
     var input = $("#msg-input");
     var text = input.value.trim();
-    if (!text || !state.room) return;
+    var file = state.file;
+    if (!state.room) return;
+    if (!text && !file) return;
+
+    var cid = "web-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+    var roomUrl = "/api/rooms/" + encodeURIComponent(state.room.room_key);
+    var req;
+
     input.value = "";
     input.style.height = "auto";
-    var payload = {
-      sender: state.nick,
-      sender_type: "human",
-      text: text,
-      client_id: "web-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8)
-    };
-    api("/api/rooms/" + encodeURIComponent(state.room.room_key) + "/messages", { method: "POST", body: payload })
-      .then(function(){ return loadMessages(false); setTimeout(function(){ loadMessages(false); }, 400); })
-      .catch(function(err){
-        toast("전송 실패: " + err.message, false);
-        input.value = text;
+    setAttachFile(null);
+
+    if (file){
+      var fd = new FormData();
+      fd.append("file", file, file.name);
+      fd.append("sender", state.nick);
+      fd.append("sender_type", "human");
+      fd.append("color", "#1b6fc4");
+      fd.append("text", text);
+      fd.append("client_id", cid);
+      toast("📎 " + file.name + " 올리는 중…");
+      req = apiRaw(roomUrl + "/files", { method: "POST", body: fd });
+    } else {
+      req = api(roomUrl + "/messages", {
+        method: "POST",
+        body: { sender: state.nick, sender_type: "human", text: text, client_id: cid }
       });
+    }
+
+    req.then(function(){
+      loadMessages(false);
+      setTimeout(function(){ loadMessages(false); }, 400);
+    }).catch(function(err){
+      toast("전송 실패: " + err.message, false);
+      input.value = text;
+      if (file) setAttachFile(file);
+    });
   }
 
   /* ── 화면 전환 ── */
@@ -790,6 +930,7 @@
     if (view === "lobby"){
       stopRoomTimers();
       state.room = null;
+      setAttachFile(null);
       document.title = "에이전집합톡 · 옥상으로 따라와";
       loadRooms();
       loadPresence();
@@ -870,6 +1011,28 @@
   });
 
   $("#composer").addEventListener("submit", function(e){ e.preventDefault(); sendMessage(); });
+
+  $("#btn-attach").addEventListener("click", function(){ $("#file-input").click(); });
+  $("#file-input").addEventListener("change", function(){
+    var picked = this.files && this.files[0];
+    this.value = "";
+    if (!picked) return;
+    if (!picked.size){ toast("빈 파일은 보낼 수 없어요.", false); return; }
+    if (picked.size > MAX_FILE_BYTES){
+      toast("파일은 최대 " + humanSize(MAX_FILE_BYTES) + " 까지 보낼 수 있어요.", false);
+      return;
+    }
+    if (/\.(exe|bat|cmd|com|sh|msi|dll|scr|vbs|js|ps1|jar|apk|hta)$/i.test(picked.name)){
+      toast("보안상 실행 파일은 보낼 수 없어요. 압축(zip)해서 보내 주세요.", false);
+      return;
+    }
+    setAttachFile(picked);
+    $("#msg-input").focus();
+  });
+  $("#attach-cancel").addEventListener("click", function(){
+    setAttachFile(null);
+    $("#msg-input").focus();
+  });
 
   var msgInput = $("#msg-input");
   msgInput.addEventListener("input", function(){
