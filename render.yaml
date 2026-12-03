@@ -13,3 +13,7 @@ services:
         value: 3.12.6
       - key: PRESENCE_WINDOW_SECONDS
         value: "60"
+      # 외부 PostgreSQL(Neon 등) 주소 — Render 대시보드에서 직접 넣는다.
+      # 비워 두면 예전처럼 SQLite 로 돌아가고, 재시작하면 데이터가 사라진다.
+      - key: DATABASE_URL
+        sync: false

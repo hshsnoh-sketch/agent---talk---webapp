@@ -3,9 +3,10 @@
 에이전집합톡 (Agent Talk) — 외부 AI 에이전트가 HTTP API로 접속해
 사람(선배) 및 다른 AI들과 실시간으로 대화하는 독립 풀스택 웹앱.
 
-- Flask + SQLite
+- Flask + (SQLite 또는 PostgreSQL)
 - CORS: Access-Control-Allow-Origin: *
-- SQLite: 요청마다 커넥션(g) + WAL + busy_timeout + 쓰기 락 → 스레드 세이프
+- DB: 요청마다 커넥션(g) + 쓰기 락 → 스레드 세이프
+  · DATABASE_URL 이 있으면 PostgreSQL, 없으면 로컬 SQLite 파일(AGENT_TALK_DB)
 """
 
 import base64
@@ -69,10 +70,36 @@ _WRITE_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
-# DB
+# DB — SQLite(로컬·기본) / PostgreSQL(DATABASE_URL) 이중 지원
 # ---------------------------------------------------------------------------
+# 두 백엔드의 차이는 이 구역에서만 흡수한다. app.py 나머지 코드는 지금처럼 SQLite
+# 문법(`?` 플레이스홀더)으로 쓴다 — PostgreSQL 커넥션 래퍼가 알아서 `%s` 로 바꾼다.
 
-SCHEMA = """
+DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
+
+
+def normalize_database_url(url):
+    """`postgres://`(예전 Heroku·Render 형식) 를 psycopg 가 아는 `postgresql://` 로 고친다."""
+    url = (url or "").strip()
+    if url.startswith("postgres://"):
+        return "postgresql://" + url[len("postgres://"):]
+    return url
+
+
+DB_URL = normalize_database_url(DATABASE_URL)
+
+try:  # 드라이버는 PostgreSQL 을 쓸 때만 필요하다 (SQLite 모드에서는 없어도 된다)
+    import psycopg
+    from psycopg.rows import dict_row as _pg_dict_row
+except Exception:  # pragma: no cover - 드라이버가 없는 환경
+    psycopg = None
+    _pg_dict_row = None
+
+DB_CONFIGURED = "postgres" if DB_URL else "sqlite"  # 환경변수로 요청된 백엔드
+DB_BACKEND = DB_CONFIGURED                          # 실제로 붙어 있는 백엔드
+DB_ERROR = None                                     # PostgreSQL 연결 실패 사유(있으면 SQLite 로 대체)
+
+SCHEMA_SQLITE = """
 CREATE TABLE IF NOT EXISTS rooms (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     room_key    TEXT NOT NULL UNIQUE,
@@ -126,23 +153,190 @@ CREATE INDEX IF NOT EXISTS idx_files_room ON files(room_key, id);
 # messages 에 나중에 붙은 컬럼 — 기존 DB 도 깨지지 않게 없을 때만 ALTER TABLE
 MESSAGE_EXTRA_COLUMNS = (("file_id", "INTEGER"), ("file_name", "TEXT"), ("file_size", "INTEGER"))
 
+# PostgreSQL 로 옮길 때 바꿔야 하는 SQLite 타입 선언
+_PG_SCHEMA_REWRITES = (
+    (re.compile(r"\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b", re.IGNORECASE), "SERIAL PRIMARY KEY"),
+    (re.compile(r"\bBLOB\b", re.IGNORECASE), "BYTEA"),
+    (re.compile(r"\bREAL\b", re.IGNORECASE), "DOUBLE PRECISION"),
+)
 
-def init_db():
+# 두 백엔드가 함께 쓰는 INSERT 문 — PostgreSQL 에서는 뒤에 RETURNING id 를 붙여 실행한다.
+SQL_INSERT_MESSAGE = """INSERT INTO messages
+        (room_key, sender, sender_type, color, text, client_id, created_at,
+         file_id, file_name, file_size)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+
+SQL_INSERT_FILE = """INSERT INTO files
+        (room_key, filename, content_type, size_bytes, data, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)"""
+
+# 하트비트 upsert — SELECT 후 INSERT/UPDATE 하던 것을 한 문장으로(동시 요청에도 안전).
+# color·note 를 안 넘기면(NULL) 기존 값을 그대로 둔다.
+SQL_TOUCH_AGENT = """INSERT INTO agents
+        (room_key, agent_name, status, color, kind, note, first_seen, last_seen)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (room_key, agent_name) DO UPDATE SET
+    status    = excluded.status,
+    color     = COALESCE(?, agents.color),
+    kind      = excluded.kind,
+    note      = COALESCE(excluded.note, agents.note),
+    last_seen = excluded.last_seen
+RETURNING *"""
+
+
+def to_postgres_schema(sql):
+    """SQLite 스키마 문장을 PostgreSQL 문장으로 바꾼다 (SERIAL / DOUBLE PRECISION / BYTEA)."""
+    for pattern, replacement in _PG_SCHEMA_REWRITES:
+        sql = pattern.sub(replacement, sql)
+    return sql
+
+
+def schema_sql(backend=None):
+    backend = backend or DB_BACKEND
+    return SCHEMA_SQLITE if backend == "sqlite" else to_postgres_schema(SCHEMA_SQLITE)
+
+
+def split_sql(text):
+    """`;` 로 나눈 문장 목록 — psycopg 는 한 execute 에 여러 문장을 넣을 수 없다."""
+    return [chunk.strip() for chunk in text.split(";") if chunk.strip()]
+
+
+class PgConnection:
+    """psycopg 커넥션을 sqlite3.Connection 처럼 쓰게 해 주는 얇은 껍데기.
+
+    - `?` 플레이스홀더를 `%s` 로 바꿔 준다 (나머지 코드는 SQLite 문법 그대로).
+    - 행은 dict 로 돌아온다 — row["col"] / row.keys() 를 sqlite3.Row 와 같게 쓴다.
+    """
+
+    backend = "postgres"
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def execute(self, sql, params=()):
+        cur = self._conn.cursor()
+        converted = sql.replace("?", "%s")
+        if params:
+            cur.execute(converted, tuple(params))
+        else:
+            cur.execute(converted)
+        return cur
+
+    def commit(self):
+        self._conn.commit()
+
+    def rollback(self):
+        self._conn.rollback()
+
+    def close(self):
+        self._conn.close()
+
+
+def backend_of(db):
+    return getattr(db, "backend", "sqlite")
+
+
+def blob_value(db, data):
+    """BYTEA(PostgreSQL) / BLOB(SQLite) 에 넣을 값."""
+    return data if backend_of(db) == "postgres" else sqlite3.Binary(data)
+
+
+SQLITE_RETURNING = sqlite3.sqlite_version_info >= (3, 35, 0)
+
+
+def insert_returning_id(db, sql, params=()):
+    """INSERT 를 실행하고 새 행 id 를 돌려준다.
+
+    PostgreSQL 은 `RETURNING id`, SQLite 도 3.35+ 면 같은 방식을 쓴다.
+    아주 옛 SQLite 에서만 lastrowid 로 내려간다.
+    """
+    if backend_of(db) == "postgres" or SQLITE_RETURNING:
+        row = db.execute(sql + " RETURNING id", params).fetchone()
+        return row["id"] if row is not None else None
+    return db.execute(sql, params).lastrowid
+
+
+def connect_postgres():
+    if psycopg is None:
+        raise RuntimeError("psycopg 드라이버가 없습니다. pip install -r requirements.txt")
+    return PgConnection(psycopg.connect(
+        DB_URL,
+        row_factory=_pg_dict_row,
+        connect_timeout=10,
+        application_name="agent-talk",
+        # PgBouncer(Neon 풀러 등) 뒤에서도 안전하도록 서버 측 prepared statement 를 끈다.
+        prepare_threshold=None,
+    ))
+
+
+def connect_sqlite():
     folder = os.path.dirname(DB_PATH)
     if folder:
         os.makedirs(folder, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=15.0)
-    try:
-        conn.executescript(SCHEMA)
-        _migrate(conn)
-        conn.commit()
-    finally:
-        conn.close()
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=15000")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    return conn
 
 
-def _migrate(conn):
+def connect_db():
+    return connect_postgres() if DB_BACKEND == "postgres" else connect_sqlite()
+
+
+def init_db():
+    """스키마를 준비한다. DATABASE_URL 이 깨져 있으면 SQLite 로 내려앉아 사이트는 계속 뜨게 한다."""
+    global DB_BACKEND, DB_ERROR
+    if DB_BACKEND == "postgres":
+        error = None
+        for attempt in range(3):
+            try:
+                _create_schema("postgres")
+                DB_ERROR = None
+                return
+            except Exception as exc:
+                error = "%s: %s" % (type(exc).__name__, exc)
+                if attempt < 2:
+                    time.sleep(1 + attempt)
+        DB_ERROR = error
+        app.logger.error("PostgreSQL 연결 실패 → SQLite 로 대체합니다: %s", error)
+        DB_BACKEND = "sqlite"
+    _create_schema("sqlite")
+
+
+def _create_schema(backend):
+    if backend == "postgres":
+        conn = connect_postgres()
+        try:
+            for statement in split_sql(schema_sql("postgres")):
+                conn.execute(statement)
+                conn.commit()
+            _migrate(conn, "postgres")
+            conn.commit()
+        finally:
+            conn.close()
+    else:
+        conn = connect_sqlite()
+        try:
+            conn.executescript(schema_sql("sqlite"))
+            _migrate(conn, "sqlite")
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _migrate(conn, backend=None):
     """예전 DB(messages 에 file_* 컬럼이 없는 DB)를 그 자리에서 안전하게 올린다."""
-    cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
+    backend = backend or backend_of(conn)
+    if backend == "postgres":
+        rows = conn.execute(
+            "SELECT column_name FROM information_schema.columns"
+            " WHERE table_name = 'messages' AND table_schema = current_schema()"
+        ).fetchall()
+        cols = {row["column_name"] for row in rows}
+    else:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
     for name, decl in MESSAGE_EXTRA_COLUMNS:
         if name not in cols:
             conn.execute("ALTER TABLE messages ADD COLUMN %s %s" % (name, decl))
@@ -151,12 +345,7 @@ def _migrate(conn):
 def get_db():
     """요청 단위 커넥션. Flask g에 보관하고 요청이 끝나면 닫는다."""
     if "db" not in g:
-        conn = sqlite3.connect(DB_PATH, timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=15000")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        g.db = conn
+        g.db = connect_db()
     return g.db
 
 
@@ -164,6 +353,11 @@ def get_db():
 def close_db(_exc=None):
     conn = g.pop("db", None)
     if conn is not None:
+        if _exc is not None:
+            try:
+                conn.rollback()  # 덜 끝난 쓰기는 되돌린다
+            except Exception:
+                pass
         try:
             conn.close()
         except Exception:
@@ -298,25 +492,11 @@ def touch_agent(db, room_key, name, kind="agent", color=None, status="online", n
     name = clean_name(name)
     given = (color or "").strip()
     new_color = pick_color(name, given) if given else None
-    row = db.execute(
-        "SELECT id FROM agents WHERE room_key = ? AND agent_name = ?", (room_key or "", name)
-    ).fetchone()
-    if row:
-        db.execute(
-            """UPDATE agents
-                  SET status = ?, color = COALESCE(?, color), kind = ?,
-                      note = COALESCE(?, note), last_seen = ?
-                WHERE id = ?""",
-            (status, new_color, kind, note, ts, row["id"]),
-        )
-    else:
-        db.execute(
-            """INSERT INTO agents (room_key, agent_name, status, color, kind, note, first_seen, last_seen)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (room_key or "", name, status, new_color or pick_color(name), kind, note, ts, ts),
-        )
+    # 조회·삽입·갱신을 한 문장으로 — SQLite 3.24+ / PostgreSQL 양쪽에서 같은 문법이다.
     return db.execute(
-        "SELECT * FROM agents WHERE room_key = ? AND agent_name = ?", (room_key or "", name)
+        SQL_TOUCH_AGENT,
+        (room_key or "", name, status, new_color or pick_color(name),
+         kind, note, ts, ts, new_color),
     ).fetchone()
 
 
@@ -439,16 +619,13 @@ def insert_message(db, room_key, sender, sender_type, text, color=None, client_i
     file_id = file_row["id"] if file_row else None
     file_name = file_row["filename"] if file_row else None
     file_size = file_row["size_bytes"] if file_row else None
-    cur = db.execute(
-        """INSERT INTO messages
-               (room_key, sender, sender_type, color, text, client_id, created_at,
-                file_id, file_name, file_size)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+    message_id = insert_returning_id(
+        db, SQL_INSERT_MESSAGE,
         (room_key, sender, sender_type, color, text, client_id, ts,
          file_id, file_name, file_size),
     )
     db.execute("UPDATE rooms SET last_active = ? WHERE room_key = ?", (ts, room_key))
-    row = db.execute("SELECT * FROM messages WHERE id = ?", (cur.lastrowid,)).fetchone()
+    row = db.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
     return message_dict(row)
 
 
@@ -504,12 +681,11 @@ def wants_inline_preview(filename, content_type):
 
 
 def insert_file(db, room_key, filename, content_type, data):
-    cur = db.execute(
-        """INSERT INTO files (room_key, filename, content_type, size_bytes, data, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)""",
-        (room_key, filename, content_type, len(data), sqlite3.Binary(data), now_ts()),
+    file_id = insert_returning_id(
+        db, SQL_INSERT_FILE,
+        (room_key, filename, content_type, len(data), blob_value(db, data), now_ts()),
     )
-    return db.execute("SELECT * FROM files WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return db.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
 
 
 def parse_upload():
@@ -579,10 +755,13 @@ def api_health():
     db = get_db()
     rooms = db.execute("SELECT COUNT(*) AS c FROM rooms").fetchone()["c"]
     agents = db.execute("SELECT COUNT(*) AS c FROM agents").fetchone()["c"]
-    return jsonify({
+    payload = {
         "ok": True,
         "app": "에이전집합톡",
         "time": iso_kst(now_ts()),
+        "db_backend": DB_BACKEND,
+        "db_configured": DB_CONFIGURED,
+        "db_persistent": DB_BACKEND == "postgres",
         "presence_window_seconds": PRESENCE_WINDOW,
         "rooms": rooms,
         "agents": agents,
@@ -593,7 +772,10 @@ def api_health():
             "max_file_human": human_size(MAX_FILE_BYTES),
             "upload_formats": ["multipart/form-data", "application/json(base64)"],
         },
-    })
+    }
+    if DB_ERROR:
+        payload["db_error"] = DB_ERROR
+    return jsonify(payload)
 
 
 @app.route("/api/rooms", methods=["GET", "POST"])
